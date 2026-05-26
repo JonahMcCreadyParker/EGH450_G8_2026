@@ -1,0 +1,1 @@
+"""EGB349/EGH450 vision processing package."""

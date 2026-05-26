@@ -1,0 +1,38 @@
+<launch>
+    <node
+        pkg="egb349_group8_vision"
+        type="yolo_detector_node.py"
+        name="egh450_yolo_detector"
+        output="screen">
+
+        <param
+            name="model_path"
+            value="/home/uavteam6/EGB349_Project_eldrone/models/yolo11n_sar_416_no_nms.torchscript"
+        />
+
+        <param name="image_size" value="640" />
+        <param name="device" value="cpu" />
+        <param name="process_every_n_frames" value="1" />
+
+        <param name="confidence" value="0.80" />
+        <param name="iou" value="0.50" />
+
+        <!-- Change to 2 or 3 if the Raspberry Pi is too slow. -->
+        <param name="process_every_n_frames" value="2" />
+
+        <param
+            name="input_topic"
+            value="/depthai_node/image/compressed"
+        />
+
+        <param
+            name="output_topic"
+            value="/yolo/image/compressed"
+        />
+
+        <param
+            name="detection_topic"
+            value="/yolo/detections"
+        />
+    </node>
+</launch>
