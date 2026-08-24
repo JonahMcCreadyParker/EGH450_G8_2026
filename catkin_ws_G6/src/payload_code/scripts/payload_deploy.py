@@ -46,6 +46,6 @@ class PayloadAutoDeploy:
 
 
 if __name__ == '__main__':
-    rospy.init_node('payload_auto_deploy', anonymous=True)
+    rospy.init_node('payload_deploy', anonymous=True)
     PayloadAutoDeploy()
     rospy.spin()
