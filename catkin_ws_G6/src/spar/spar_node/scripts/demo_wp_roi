@@ -9,6 +9,7 @@ import actionlib
 from actionlib_msgs.msg import GoalStatus
 
 from geometry_msgs.msg import Point, PoseStamped
+from std_msgs.msg import String
 
 from spar_msgs.msg import FlightMotionAction, FlightMotionGoal
 
@@ -45,6 +46,10 @@ class Guidance():
 		# Prevent landing from being triggered more than once
 		self.landing_triggered = False
 
+		# Latest ROI target type and stored ArUco landing position
+		self.roi_target_type = None
+		self.aruco_landing_roi = None
+
 		
 		# Make some space to record down our current location
 		self.current_location = Point()
@@ -76,9 +81,11 @@ class Guidance():
 			# Callback to save "current location" such that we can perform and return
 			# from a diversion to the correct location
 			# XXX: These topics could be hard-coded to avoid using a launch file
-			self.sub_pose = rospy.Subscriber("~pose", PoseStamped, self.callback_pose)
+			self.sub_pose = rospy.Subscriber("mavros/local_position/pose", PoseStamped, self.callback_pose)
 			# Subscriber to catch "ROI" diversion commands
 			self.sub_roi = rospy.Subscriber("~roi", PoseStamped, self.callback_inspect_roi)
+			# Subscriber to identify ROI target type
+			self.sub_roi_type = rospy.Subscriber("~roi_type", String, self.callback_roi_type)
 			# Subscribe to battery
 			self.sub_battery = rospy.Subscriber("/mavros/battery",BatteryState,self.callback_battery)
 
@@ -136,6 +143,7 @@ class Guidance():
 		# Unregister anything that needs it here
 		self.sub_pose.unregister()
 		self.sub_roi.unregister()
+		self.sub_roi_type.unregister()
 		self.spar_client.cancel_goal()
 
 		rospy.loginfo("Guidance stopped")
@@ -145,6 +153,7 @@ class Guidance():
 	def callback_pose(self, msg_in):
 		# Store the current position at all times so it can be accessed later
 		self.current_location = msg_in.pose.position
+
 
 	def callback_battery(self, msg):
 		percentage = msg.percentage * 100
@@ -169,29 +178,68 @@ class Guidance():
 			# Cancel the currently active waypoint
 			self.spar_client.cancel_goal()
 
-			# Hand control over to land.py
+			# Hand control over to land
 			trigger_landing()
 
 			# Landing is complete, shut down guidance node
 			rospy.signal_shutdown("Low battery landing complete")
 # ------------------------------------------------
 
-
-
-
-
 		# Print 20% warning only once
 		elif percentage <= 20 and not self.warning_20_sent:
 			rospy.logwarn("Warning: battery at %.1f%%", percentage)
 			self.warning_20_sent = True
 
+
+	# This function stores the target type for the next ROI pose
+	def callback_roi_type(self, msg_in):
+		self.roi_target_type = msg_in.data.strip().upper()
+
+
 	# This function will fire whenever a ROI pose message is sent
 	# It is also responsible for handling the ROI "inspection task"
 	def callback_inspect_roi(self, msg_in):
+		# Get target type sent with this ROI
+		target_type = self.roi_target_type
+
+		# The type and pose are separate ROS topics, so allow a brief moment
+		# for the type message to arrive if the pose callback runs first.
+		if target_type is None:
+			try:
+				type_msg = rospy.wait_for_message("~roi_type", String, timeout=0.2)
+				target_type = type_msg.data.strip().upper()
+			except rospy.ROSException:
+				pass
+
+		self.roi_target_type = None
+
+		if target_type not in ["P", "B", "A"]:
+			rospy.logwarn("ROI pose received without a valid target type")
+			return
+
+		# ArUco landing location is stored until the lawn mower pattern finishes
+		if target_type == "A":
+			self.aruco_landing_roi = [
+				msg_in.pose.position.x,
+				msg_in.pose.position.y,
+				2.0,
+				0.0
+			]
+
+			rospy.loginfo(
+				"ArUco landing ROI stored at (%.2f, %.2f, %.2f)",
+				msg_in.pose.position.x,
+				msg_in.pose.position.y,
+				2.0
+			)
+
+			return
+
 		# Ignore new ROI requests while already completing a diversion
 		if self.performing_roi:
 			rospy.logwarn("ROI request ignored - diversion already in progress")
 			return
+
 		# Set our flag that we are performing the diversion
 		self.performing_roi = True
 
@@ -205,13 +253,15 @@ class Guidance():
 
 		# Set the "diversion waypoint" (at yaw zero)
 		dwp = [msg_in.pose.position.x, msg_in.pose.position.y, msg_in.pose.position.z, 0.0]
+
 		# Set the "return waypoint" (at yaw zero)
-		rwp = [self.current_location.x, self.current_location.y, self.current_location.z, 0.0] # It's this line that I think is the issue
+		rwp = [self.current_location.x, self.current_location.y, self.current_location.z, 0.0]
 
 		# XXX: Could pause here for a moment with ( "rospy.sleep(...)" ) to make sure the UAV stops correctly
 
 		self.send_wp(dwp)
 		self.spar_client.wait_for_result()
+
 		if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
 			# Something went wrong, cancel out of guidance!
 			rospy.signal_shutdown("cancelled")
@@ -224,8 +274,8 @@ class Guidance():
 		rospy.loginfo("Returning to flight plan...")
 		self.send_wp(rwp) 	#command for returning to original waypoint prev
 
-
 		self.spar_client.wait_for_result()
+
 		if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
 			# Something went wrong, cancel out of guidance!
 			rospy.signal_shutdown("cancelled")
@@ -235,9 +285,10 @@ class Guidance():
 		# "waypoint_counter - 1" represents the "current waypoint"
 		rospy.loginfo("Resuming flight plan from waypoint %i!" % (self.waypoint_counter - 1))
 		self.send_wp(self.waypoints[self.waypoint_counter - 1])
-		# Unset our flag that we are performing a diversion
+		# Unset our flag that we are performing the diversion
 		# to allow the waypoint timer to take back over
 		self.performing_roi = False
+
 
 	# This function is for convinience to simply send out a new waypoint
 	def send_wp(self, wp):
@@ -293,8 +344,9 @@ class Guidance():
 					self.send_wp(self.waypoints[self.waypoint_counter])
 					# Increment our waypoint counter
 					self.waypoint_counter += 1
+
 				else:
-					rospy.loginfo("Final waypoint reached. Initiating landing...")
+					rospy.loginfo("Final waypoint reached.")
 
 					# Prevent any other landing requests
 					self.landing_triggered = True
@@ -304,6 +356,31 @@ class Guidance():
 
 					# Stop waypoint status checks
 					self.timer.shutdown()
+
+					# If an ArUco landing point was found, fly to it first
+					if self.aruco_landing_roi is not None:
+						rospy.loginfo("Flying to stored ArUco landing ROI...")
+
+						self.send_wp(
+							self.aruco_landing_roi
+						)
+
+						self.spar_client.wait_for_result()
+
+						if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
+							rospy.signal_shutdown(
+								"ArUco landing waypoint failed"
+							)
+							return
+						
+						rospy.loginfo(
+							"Reached ArUco landing ROI. Initiating landing..."
+						)
+
+					else:
+						rospy.logwarn(
+							"No ArUco landing ROI stored. Landing at final waypoint."
+						)
 
 					# Begin autonomous landing
 					trigger_landing()
@@ -315,29 +392,31 @@ class Guidance():
 				rospy.loginfo("Mission cancelled!")
 				rospy.signal_shutdown("cancelled")
 
+
 def trigger_takeoff():
     rospy.loginfo("[SPAR] Starting takeoff sequence...")
     
     # 1. Launch the takeoff script from your spar package
-    takeoff_process = subprocess.Popen(["rosrun", "spar_node", "takeoff.py"])
+    takeoff_process = subprocess.Popen(["rosrun", "spar_node", "takeoff"])
     
     # 2. Wait for the take-off script to run before starting another
     takeoff_process.wait()
     
     rospy.loginfo("[SPAR] Takeoff complete. Starting waypoint mission.")
 
+
 def trigger_landing():
     rospy.loginfo("[SPAR] Landing point acquired. Initiating land sequence...")
     
     # 1. Launch the land script from your spar package
-    # This runs land.py in a background process
-    land_process = subprocess.Popen(["rosrun", "spar_node", "land.py"])
+    # This runs land in a background process
+    land_process = subprocess.Popen(["rosrun", "spar_node", "land"])
     
-    # 2. Wait a brief moment (e.g., 0.2s) for land.py to spin up and start publishing
+    # 2. Wait a brief moment for land to spin up and start publishing
     land_process.wait()
     
     # 3. Shutdown the demo_wp node safely
-    # This completely kills this script's publishers so PX4 only listens to land.py
+    # This completely kills this script's publishers so PX4 only listens to land
     rospy.loginfo("[SPAR] Landing complete. Hand over to manual control for shutdown.")
 
 
@@ -368,7 +447,7 @@ def main(args):
 		[-3.0,  1.5,  2.0,  0.0],
 		[ 3.0,  1.5,  2.0,  0.0],
 		[ 0.0,  0.0,  2.0,  0.0]    # to origin
-		]
+	]
 
 	# Take off first
 	trigger_takeoff()
@@ -388,4 +467,3 @@ if __name__ == '__main__':
 		pass
 
 	print('')
-	
