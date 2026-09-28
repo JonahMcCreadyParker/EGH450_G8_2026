@@ -50,6 +50,8 @@
 
     <include file="$(find spar_node)/launch/spar.launch"/>
 
+    <!-- Breadcrumb obstacle-aware path planner -->
+    <include file="$(find breadcrumb)/launch/breadcrumb.launch"/>
 
     <!-- ========================================================= -->
     <!-- MAVROS                                                    -->

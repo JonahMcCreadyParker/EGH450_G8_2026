@@ -18,7 +18,7 @@ flight:
 
   yaw_speed: 0.2
 
-  position_tolerance: 0.1
+  position_tolerance: 0.05
   yaw_tolerance: 0.1
 
 
@@ -71,6 +71,17 @@ topics:
 
 spar:
   action: "/spar/flight"
+
+
+# ------------------------------------------------------------
+# Navigation / Path Planning
+# ------------------------------------------------------------
+
+navigation:
+  breadcrumb_service: "/breadcrumb/request_path"
+  service_timeout: 10.0
+  use_sparse_path: true
+
 
 
 # ------------------------------------------------------------

@@ -86,6 +86,44 @@
         file="$(find spar_node)/launch/spar.launch"
     />
 
+    <!-- ===================================================== -->
+    <!-- Occupancy Grid                                       -->
+    <!-- ===================================================== -->
+
+    <node
+        pkg="qutas_lab_450"
+        type="area_map_node"
+        name="area_map"
+        clear_params="true"
+        output="screen"
+    >
+
+        <remap
+            from="~/grid"
+            to="/grid"
+        />
+
+        <param
+            name="frame_id"
+            value="map"
+            type="str"
+        />
+
+        <rosparam
+            command="load"
+            file="$(find qutas_lab_450)/launch/map_layout.yaml"
+        />
+
+    </node>
+
+
+    <!-- ===================================================== -->
+    <!-- Breadcrumb                                            -->
+    <!-- ===================================================== -->
+
+    <include
+        file="$(find breadcrumb)/launch/breadcrumb.launch"
+    />
 
     <!-- ===================================================== -->
     <!-- Guidance                                              -->
@@ -120,5 +158,13 @@
         />
 
     </node>
+
+    <!-- ========================================================= -->
+    <!-- Payload Deployment Subsystem                              -->
+    <!-- ========================================================= -->
+
+    <include
+        file="$(find egh450_payload_deploy)/launch/pdd_launch.launch"
+    />
 
 </launch>

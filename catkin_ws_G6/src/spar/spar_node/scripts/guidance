@@ -15,7 +15,7 @@ from sensor_msgs.msg import BatteryState
 from std_msgs.msg import Bool, String
 
 from spar_msgs.msg import FlightMotionAction, FlightMotionGoal
-
+from breadcrumb.srv import RequestPath
 
 # ============================================================
 # Mission / motion states
@@ -203,6 +203,15 @@ class Guidance:
             FlightMotionAction,
         )
 
+        # --------------------------------------------------------
+        # Breadcrumb path-planning client
+        # --------------------------------------------------------
+
+        self.path_client = rospy.ServiceProxy(
+            self.breadcrumb_service,
+            RequestPath,
+        )
+
         rospy.on_shutdown(self.shutdown)
 
         self._log_configuration_summary()
@@ -322,6 +331,19 @@ class Guidance:
         # SPAR
         self.spar_action = p(
             "~spar/action"
+        )
+
+        # Navigation / Breadcrumb
+        self.breadcrumb_service = p(
+            "~navigation/breadcrumb_service"
+        )
+
+        self.breadcrumb_timeout = float(
+            p("~navigation/service_timeout")
+        )
+
+        self.use_sparse_path = bool(
+            p("~navigation/use_sparse_path")
         )
 
         # Mission
@@ -825,6 +847,207 @@ class Guidance:
             float(position.z),
             0.0,
         ]
+
+
+    # ============================================================
+    # Breadcrumb path planning
+    # ============================================================
+
+    def wait_for_path_planner(self):
+        """
+        Wait until Breadcrumb has received /grid and has
+        started its request_path service.
+        """
+
+        rospy.loginfo(
+            "[GUIDANCE] Waiting for Breadcrumb path planner: %s",
+            self.breadcrumb_service,
+        )
+
+        try:
+            rospy.wait_for_service(
+                self.breadcrumb_service,
+                timeout=self.breadcrumb_timeout,
+            )
+
+        except rospy.ROSException:
+            rospy.logerr(
+                "[GUIDANCE] Breadcrumb service was not available "
+                "within %.1f seconds.",
+                self.breadcrumb_timeout,
+            )
+
+            return False
+
+        rospy.loginfo(
+            "[GUIDANCE] Breadcrumb path planner available."
+        )
+
+        return True
+
+
+    def plan_path(self, destination):
+        """
+        Ask Breadcrumb for an obstacle-free 2-D route from the
+        UAV's current position to the requested destination.
+
+        destination:
+            [X, Y, Z, Yaw]
+
+        Returns:
+            List of [X, Y, Z, Yaw] path waypoints.
+
+        Returns an empty list if planning fails.
+        """
+
+        if self.current_pose is None:
+            rospy.logerr(
+                "[GUIDANCE] Cannot plan path: current pose unavailable."
+            )
+
+            return []
+
+        start = Point()
+
+        start.x = self.current_pose.pose.position.x
+        start.y = self.current_pose.pose.position.y
+        start.z = self.current_pose.pose.position.z
+
+        end = Point()
+
+        end.x = destination[0]
+        end.y = destination[1]
+        end.z = destination[2]
+
+        rospy.loginfo(
+            "[GUIDANCE] Requesting Breadcrumb path: "
+            "(%.2f, %.2f) -> (%.2f, %.2f)",
+            start.x,
+            start.y,
+            end.x,
+            end.y,
+        )
+
+        try:
+            response = self.path_client(
+                start=start,
+                end=end,
+            )
+
+        except rospy.ServiceException as exc:
+            rospy.logerr(
+                "[GUIDANCE] Breadcrumb service call failed: %s",
+                exc,
+            )
+
+            return []
+
+        if (
+            self.use_sparse_path
+            and len(response.path_sparse.poses) > 0
+        ):
+            poses = response.path_sparse.poses
+
+        else:
+            poses = response.path.poses
+
+        if len(poses) == 0:
+            rospy.logerr(
+                "[GUIDANCE] Breadcrumb returned no valid path."
+            )
+
+            return []
+
+        path = []
+
+        for pose in poses:
+
+            waypoint = [
+                float(pose.position.x),
+                float(pose.position.y),
+                float(destination[2]),
+                float(destination[3]),
+            ]
+
+            path.append(waypoint)
+
+        # Breadcrumb normally includes the starting position as
+        # the first path point. Do not command the aircraft to fly
+        # back to the position it is already occupying.
+        if len(path) > 1:
+
+            dx = (
+                path[0][0]
+                - self.current_pose.pose.position.x
+            )
+
+            dy = (
+                path[0][1]
+                - self.current_pose.pose.position.y
+            )
+
+            start_distance = math.sqrt(
+                dx * dx + dy * dy
+            )
+
+            if start_distance <= self.position_tolerance:
+                path.pop(0)
+
+        rospy.loginfo(
+            "[GUIDANCE] Breadcrumb returned %d navigation point(s).",
+            len(path),
+        )
+
+        return path
+
+
+    def navigate_to(
+        self,
+        destination,
+        description,
+        allow_roi_interrupt=False,
+    ):
+        """
+        Obstacle-aware movement.
+
+        Breadcrumb determines the safe horizontal route.
+        Each returned path point is then flown using the normal
+        SPAR fly_to() function.
+        """
+
+        path = self.plan_path(
+            destination
+        )
+
+        if len(path) == 0:
+            return MotionResult.FAILED
+
+        for index, waypoint in enumerate(path):
+
+            rospy.loginfo(
+                "[GUIDANCE] Navigation point %d/%d -> "
+                "(%.2f, %.2f, %.2f)",
+                index + 1,
+                len(path),
+                waypoint[0],
+                waypoint[1],
+                waypoint[2],
+            )
+
+            result = self.fly_to(
+                waypoint,
+                "{} - path point {}/{}".format(
+                    description,
+                    index + 1,
+                    len(path),
+                ),
+                allow_roi_interrupt=allow_roi_interrupt,
+            )
+
+            if result != MotionResult.SUCCEEDED:
+                return result
+
+        return MotionResult.SUCCEEDED
 
     # ============================================================
     # SPAR motion layer
@@ -1430,7 +1653,7 @@ class Guidance:
         # 1. Fly horizontally above target
         # --------------------------------------------------------
 
-        result = self.fly_to(
+        result = self.navigate_to(
             approach_waypoint,
             "Fly above target at search height",
             allow_roi_interrupt=False,
@@ -1553,7 +1776,7 @@ class Guidance:
         # 5. Return to interruption location
         # --------------------------------------------------------
 
-        result = self.fly_to(
+        result = self.navigate_to(
             return_waypoint,
             "Return to interrupted "
             "search position",
@@ -1698,7 +1921,7 @@ class Guidance:
                 search_waypoint[3],
             )
 
-            result = self.fly_to(
+            result = self.navigate_to(
                 search_waypoint,
                 "Search waypoint {}/{}".format(
                     self.current_waypoint_index + 1,
@@ -1859,7 +2082,7 @@ class Guidance:
             "ArUco landing ROI."
         )
 
-        return self.fly_to(
+        return self.navigate_to(
             self.aruco_landing_roi,
             "Final approach to "
             "ArUco landing ROI",
@@ -1984,6 +2207,19 @@ class Guidance:
             )
 
         if rospy.is_shutdown():
+
+            return
+
+
+        # --------------------------------------------------------
+        # Wait for obstacle-aware path planner
+        # --------------------------------------------------------
+
+        if not self.wait_for_path_planner():
+
+            self.abort_mission(
+                "Breadcrumb path planner unavailable."
+            )
 
             return
 
